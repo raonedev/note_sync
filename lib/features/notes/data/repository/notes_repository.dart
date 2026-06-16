@@ -1,3 +1,5 @@
+import 'dart:developer' as dev;
+
 import '../../domain/models/note_model.dart';
 import '../local/notes_local_datasource.dart';
 import '../remote/notes_remote_datasource.dart';
@@ -13,8 +15,52 @@ class NotesRepository {
   Future<void> updateNote(NoteModel note) => localDS.userUpdateNote(note);
   Future<void> deleteNote(String id) => localDS.userDeleteNote(id);
 
-  // Core Sync Algorithm
-  Future<void> synchronizeData(Function(NoteModel local, NoteModel remote) onConflictDetected) async {
+  // Core Sync Algorithm: Pull down cloud updates first, then push local changes
+  Future<void> synchronizeData(
+    Function(NoteModel local, NoteModel remote) onConflictDetected,
+  ) async {
+    // ==========================================================================
+    // PHASE 1: PULL REMAINING UPDATES FROM CLOUD DOWN LOCALLY FIRST
+    // ==========================================================================
+    try {
+      final cloudNotes = await remoteDS.fetchAllRemoteNotes();
+      for (var remoteNote in cloudNotes) {
+        final local = await localDS.getNoteById(remoteNote.id);
+
+        if (local == null) {
+          // Note doesn't exist locally at all, save it safely
+          await localDS.saveNoteRaw(remoteNote.copyWith(sync_status: 'synced'));
+        } else {
+          // If the note exists locally, check its sync status before overwriting it
+          DateTime localTime = DateTime.parse(local.updatedAt);
+          DateTime remoteTime = DateTime.parse(remoteNote.updatedAt);
+
+          if (remoteTime.isAfter(localTime)) {
+            if (local.sync_status == 'pending') {
+              // ⚠️ CONFLICT: Server has a newer update, but local also has un-synced changes!
+              await localDS.saveNoteRaw(
+                local.copyWith(sync_status: 'conflict'),
+              );
+              onConflictDetected(local, remoteNote);
+              return; // Halt synchronization until the user resolves this specific note collision
+            } else {
+              // Safe to overwrite: Local data was already synced, so cloud has the newer absolute truth
+              await localDS.saveNoteRaw(
+                remoteNote.copyWith(sync_status: 'synced'),
+              );
+            }
+          }
+        }
+      }
+    } catch (e) {
+      dev.log('🚨 Failed pulling from cloud during Phase 1: ',error: e);
+      // If the network drops here, we return early since we cannot verify data state safety
+      return;
+    }
+
+    // ==========================================================================
+    // PHASE 2: PUSH OUTBOUND PENDING LOCAL CHANGES TO THE SERVER
+    // ==========================================================================
     final logs = await localDS.getPendingLogs();
 
     for (final log in logs) {
@@ -22,50 +68,36 @@ class NotesRepository {
       final int logId = log['id'];
 
       final localNote = await localDS.getNoteById(noteId);
-      final remoteNote = await remoteDS.fetchRemoteNoteById(noteId);
 
       if (localNote == null) {
         await localDS.deleteLog(logId);
         continue;
       }
 
-      // Conflict detection logic
-      if (remoteNote != null) {
-        DateTime localTime = DateTime.parse(localNote.updatedAt);
-        DateTime remoteTime = DateTime.parse(remoteNote.updatedAt);
-
-        if (remoteTime.isAfter(localTime)) {
-          // Flag conflict state locally to prompt user resolution
-          await localDS.saveNoteRaw(localNote.copyWith(sync_status: 'conflict'));
-          onConflictDetected(localNote, remoteNote);
-          return; 
-        }
+      // Skip processing if a note was flagged as a conflict during the pulling stage
+      if (localNote.sync_status == 'conflict') {
+        continue;
       }
 
       try {
+        // Safe to upload since Phase 1 cleared out any potential timeline anomalies
         await remoteDS.upsertRemoteNote(localNote);
         await localDS.saveNoteRaw(localNote.copyWith(sync_status: 'synced'));
         await localDS.deleteLog(logId);
       } catch (e) {
-        // Break sync cycle if remote server network goes down unexpectedly
-        break; 
+        // Break the loop if the server connection drops mid-upload execution
+        break;
       }
     }
-
-    // Post outbound outbox cleanup, pull remaining updates from cloud down locally
-    try {
-      final cloudNotes = await remoteDS.fetchAllRemoteNotes();
-      for (var remoteNote in cloudNotes) {
-        final local = await localDS.getNoteById(remoteNote.id);
-        if (local == null || DateTime.parse(remoteNote.updatedAt).isAfter(DateTime.parse(local.updatedAt))) {
-          await localDS.saveNoteRaw(remoteNote.copyWith(sync_status: 'synced'));
-        }
-      }
-    } catch (_) {}
   }
 
   Future<void> resolveConflict(NoteModel resolvedNote) async {
-    await localDS.saveNoteRaw(resolvedNote.copyWith(sync_status: 'pending', updatedAt: DateTime.now().toUtc().toIso8601String()));
+    await localDS.saveNoteRaw(
+      resolvedNote.copyWith(
+        sync_status: 'pending',
+        updatedAt: DateTime.now().toUtc().toIso8601String(),
+      ),
+    );
     await remoteDS.upsertRemoteNote(resolvedNote);
     await localDS.saveNoteRaw(resolvedNote.copyWith(sync_status: 'synced'));
     // Clear out residual outdated log mappings
